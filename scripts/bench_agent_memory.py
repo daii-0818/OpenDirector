@@ -1021,12 +1021,28 @@ def merge_results(results):
     roles = sorted({
         result.get('role') for result in results if result.get('role')
     })
+    provenance_errors = []
+    source_kind = source_kinds[0] if len(source_kinds) == 1 else (source_kinds or None)
+    if results:
+        if len(source_kinds) != 1:
+            provenance_errors.append('sourceKind inconsistent across workers')
+        elif source_kind == 'git':
+            if len(code_shas) != 1:
+                provenance_errors.append('codeSha inconsistent across workers')
+            if source_digests:
+                provenance_errors.append('archive sourceDigest set for git source')
+            if any(value is not False for value in dirty_values):
+                provenance_errors.append('git worktreeDirty missing or dirty across workers')
+        elif source_kind == 'archive':
+            if len(source_digests) != 1:
+                provenance_errors.append('sourceDigest inconsistent across workers')
+            if code_shas:
+                provenance_errors.append('codeSha set for archive source')
+            if any(value is not None for value in dirty_values):
+                provenance_errors.append('archive worktreeDirty set across workers')
     return {
         'roles': roles,
-        'sourceKind': (
-            source_kinds[0] if len(source_kinds) == 1
-            else (source_kinds or None)
-        ),
+        'sourceKind': source_kind,
         'sourceDigest': (
             source_digests[0] if len(source_digests) == 1
             else (source_digests or None)
@@ -1039,6 +1055,7 @@ def merge_results(results):
             any(dirty_values) if dirty_values and all(value is not None for value in dirty_values)
             else None
         ),
+        'provenanceErrors': provenance_errors,
         'rendererVersion': (
             renderer_versions[0] if len(renderer_versions) == 1
             else (renderer_versions or None)
@@ -1089,6 +1106,8 @@ def result_errors(candidate, baseline, mismatches, expected_mismatches=()):
         + (baseline['checks']['errors'] if baseline else 0)
         + len(candidate.get('digestErrors', []))
         + (len(baseline.get('digestErrors', [])) if baseline else 0)
+        + len(candidate.get('provenanceErrors', []))
+        + (len(baseline.get('provenanceErrors', [])) if baseline else 0)
         + cross_side
     )
 

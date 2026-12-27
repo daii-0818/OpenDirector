@@ -986,15 +986,31 @@ def test_memory_prepare_runner_cancelled_worker_past_deadline_is_not_timeout():
 def test_memory_prepare_runner_discards_late_completion_after_deadline():
     from opendirector.agent.memory_prepare import MemoryPrepareRunner
     runner = MemoryPrepareRunner(max_workers=1)
+    entered = threading.Event()
+    release = threading.Event()
 
     def late_prepare():
-        time.sleep(0.03)
+        entered.set()
+        release.wait(1)
         return 'late'
 
     async def scenario():
         task = asyncio.create_task(runner.prepare(late_prepare, timeout=0.01))
-        await asyncio.sleep(0)
-        time.sleep(0.05)
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert entered.is_set()
+        timer = threading.Timer(0.02, release.set)
+        timer.start()
+        try:
+            stop = time.perf_counter() + 1.0
+            while runner.snapshot()['completed'] == 0 and time.perf_counter() < stop:
+                time.sleep(0.001)
+            assert runner.snapshot()['completed'] == 1
+        finally:
+            timer.cancel()
+            release.set()
         return await task
 
     result = asyncio.run(scenario())
@@ -1747,6 +1763,43 @@ def test_benchmark_merge_results_preserves_source_provenance():
     assert merged['sourceDigest'] == digest
     assert merged['codeSha'] is None
     assert merged['worktreeDirty'] is None
+    assert merged['provenanceErrors'] == []
+
+
+def test_benchmark_merged_provenance_mismatch_is_counted_as_error():
+    bench = _load_benchmark_module()
+
+    def side(*, code_sha=None, dirty=None, kind='git', digest=None):
+        return {
+            'role': 'candidate',
+            'operations': {'render_cold_100': {'samples': [1.0]}},
+            'digests': {'render_cold_100': 'sha256:' + 'd' * 64},
+            'checks': {'errors': 0, 'verified': 1},
+            'errors': [],
+            'codeSha': code_sha,
+            'worktreeDirty': dirty,
+            'sourceKind': kind,
+            'sourceDigest': digest,
+        }
+
+    sha_changed = bench.merge_results([
+        side(code_sha='a' * 40, dirty=False),
+        side(code_sha='b' * 40, dirty=False),
+    ])
+    assert sha_changed['provenanceErrors']
+    assert bench.result_errors(sha_changed, None, []) > 0
+    mixed_kind = bench.merge_results([
+        side(code_sha='a' * 40, dirty=False),
+        side(kind='archive', digest='sha256:' + 'c' * 64),
+    ])
+    assert mixed_kind['provenanceErrors']
+    assert bench.result_errors(mixed_kind, None, []) > 0
+    mixed_dirty = bench.merge_results([
+        side(code_sha='a' * 40, dirty=False),
+        side(code_sha='a' * 40, dirty=True),
+    ])
+    assert mixed_dirty['provenanceErrors']
+    assert bench.result_errors(mixed_dirty, None, []) > 0
 
 
 def _prepare_bounds_metrics(*, single_outcome='completed', high_water=1024):
@@ -1885,10 +1938,15 @@ def test_benchmark_cross_side_digest_mismatch_fails_despite_passing_local_checks
 
     def side(digest):
         return {
+            'role': 'candidate',
             'operations': {'render_cold_100': {'samples': [1.0]}},
             'digests': {'render_cold_100': digest},
             'checks': {'errors': 0, 'verified': 1},
             'errors': [],
+            'codeSha': None,
+            'worktreeDirty': None,
+            'sourceKind': 'archive',
+            'sourceDigest': 'sha256:' + '0' * 64,
         }
 
     candidate = bench.merge_results([side(first_digest)])
