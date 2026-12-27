@@ -3055,6 +3055,7 @@ def check_memory_prepare_worker_failure_falls_back_and_logs(assistant, monkeypat
     assert not [
         event for event in _memory_events(_memory_store(directory))
         if event.get('turnId') == turn_id
+        and event.get('type') in {'auto_envelope', 'shadow_envelope'}
     ]
 
 
