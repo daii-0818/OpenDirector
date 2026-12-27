@@ -2,6 +2,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
+import subprocess
 import threading
 import time
 from hashlib import sha256
@@ -942,6 +943,72 @@ def test_memory_prepare_runner_queued_timeout_holds_slot_until_worker_finishes()
     assert snapshot['backgroundWallMsMax'] > 0
 
 
+def test_memory_prepare_runner_cancelled_worker_past_deadline_is_not_timeout():
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_prepare():
+        entered.set()
+        release.wait(3)
+        return 'done'
+
+    async def scenario():
+        task = asyncio.create_task(runner.prepare(slow_prepare, timeout=0.05))
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert entered.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.08)
+        release.set()
+        for _ in range(100):
+            if runner.snapshot()['activeWorkers'] == 0:
+                break
+            await asyncio.sleep(0.01)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+    snapshot = runner.snapshot()
+    assert snapshot['activeWorkers'] == 0
+    assert snapshot['cancelledCount'] == 1
+    assert snapshot['timeoutCount'] == 0
+    assert snapshot['backgroundFinished'] == 1
+    assert snapshot['backgroundWallMsMax'] > 50
+
+
+def test_memory_prepare_runner_discards_late_completion_after_deadline():
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+
+    def late_prepare():
+        time.sleep(0.03)
+        return 'late'
+
+    async def scenario():
+        task = asyncio.create_task(runner.prepare(late_prepare, timeout=0.01))
+        await asyncio.sleep(0)
+        time.sleep(0.05)
+        return await task
+
+    result = asyncio.run(scenario())
+    snapshot = runner.snapshot()
+    assert result.outcome == 'timeout'
+    assert result.context is None
+    assert result.wall_ms is not None and result.wall_ms >= 20
+    assert snapshot['completed'] == 1
+    assert snapshot['timeoutCount'] == 1
+    assert snapshot['backgroundFinished'] == 1
+    assert snapshot['backgroundWallMsMax'] > 0
+    assert snapshot['activeWorkers'] == 0
+
+
 def test_memory_prepare_runner_queued_cancel_holds_slot_until_worker_finishes():
     from opendirector.agent.memory_prepare import MemoryPrepareRunner
     runner = MemoryPrepareRunner(max_workers=1)
@@ -1002,6 +1069,70 @@ def test_memory_prepare_runner_queued_cancel_holds_slot_until_worker_finishes():
     assert snapshot['cancelledCount'] == 1
     assert snapshot['backgroundFinished'] == 1
     assert snapshot['backgroundWallMsMax'] > 0
+
+
+def test_memory_prepare_runner_cancelled_future_before_start_releases_slot(monkeypatch):
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+    blocker_entered = threading.Event()
+    blocker_release = threading.Event()
+    target_entered = threading.Event()
+
+    def blocker():
+        blocker_entered.set()
+        blocker_release.wait(5)
+
+    def target():
+        target_entered.set()
+        return 'queued'
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker_future = loop.run_in_executor(None, blocker)
+        for _ in range(300):
+            if blocker_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert blocker_entered.is_set()
+        original = loop.run_in_executor
+        futures = []
+
+        def capture(*args, **kwargs):
+            future = original(*args, **kwargs)
+            futures.append(future)
+            return future
+
+        monkeypatch.setattr(loop, 'run_in_executor', capture)
+        task = asyncio.create_task(runner.prepare(target, timeout=5))
+        for _ in range(300):
+            if futures:
+                break
+            await asyncio.sleep(0.01)
+        assert futures
+        futures[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(100):
+            if runner.snapshot()['activeWorkers'] == 0:
+                break
+            await asyncio.sleep(0.005)
+        assert not target_entered.is_set()
+        snapshot = runner.snapshot()
+        assert snapshot['activeWorkers'] == 0
+        assert snapshot['cancelledCount'] == 1
+        assert snapshot['backgroundFinished'] == 0
+        blocker_release.set()
+        await blocker_future
+        follow_up = await runner.prepare(lambda: 'ok', timeout=1)
+        return follow_up
+
+    try:
+        follow_up = asyncio.run(scenario())
+    finally:
+        blocker_release.set()
+    assert follow_up.outcome == 'completed'
+    assert follow_up.context == 'ok'
 
 
 def test_prepare_memory_context_reports_activation_counts_from_snapshot(tmp_path, monkeypatch):
@@ -1558,6 +1689,190 @@ def _load_benchmark_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_benchmark_source_provenance_distinguishes_git_and_archive(tmp_path):
+    bench = _load_benchmark_module()
+    enclosing = tmp_path / 'enclosing'
+    enclosing.mkdir()
+    subprocess.run(['git', 'init', '-q', str(enclosing)], check=True)
+    archive = enclosing / 'archive'
+    archive.mkdir()
+    (archive / 'module.py').write_text('value = 1\n', encoding='utf-8')
+    provenance = bench.source_provenance(archive)
+    assert provenance['sourceKind'] == 'archive'
+    assert provenance['codeSha'] is None
+    assert provenance['worktreeDirty'] is None
+    assert provenance['sourceDigest'].startswith('sha256:')
+    assert bench.code_sha(archive) is None
+    assert bench.worktree_dirty(archive) is None
+    first_digest = provenance['sourceDigest']
+    (archive / 'module.py').write_text('value = 2\n', encoding='utf-8')
+    assert bench.source_provenance(archive)['sourceDigest'] != first_digest
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    (repo / 'module.py').write_text('value = 1\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', 'module.py'], check=True)
+    subprocess.run([
+        'git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init',
+    ], check=True)
+    git_provenance = bench.source_provenance(repo)
+    assert git_provenance['sourceKind'] == 'git'
+    assert git_provenance['worktreeDirty'] is False
+    assert git_provenance['sourceDigest'] is None
+    assert len(git_provenance['codeSha']) == 40
+    (repo / 'module.py').write_text('value = 2\n', encoding='utf-8')
+    assert bench.source_provenance(repo)['worktreeDirty'] is True
+
+
+def test_benchmark_merge_results_preserves_source_provenance():
+    bench = _load_benchmark_module()
+    digest = 'sha256:' + 'a' * 64
+    side = {
+        'role': 'baseline',
+        'operations': {'render_cold_100': {'samples': [1.0]}},
+        'digests': {'render_cold_100': digest},
+        'checks': {'errors': 0, 'verified': 1},
+        'errors': [],
+        'codeSha': None,
+        'worktreeDirty': None,
+        'sourceKind': 'archive',
+        'sourceDigest': digest,
+    }
+    merged = bench.merge_results([side])
+    assert merged['roles'] == ['baseline']
+    assert merged['sourceKind'] == 'archive'
+    assert merged['sourceDigest'] == digest
+    assert merged['codeSha'] is None
+    assert merged['worktreeDirty'] is None
+
+
+def _prepare_bounds_metrics(*, single_outcome='completed', high_water=1024):
+    single = {
+        'outcome': single_outcome,
+        'waitedMs': 5.0,
+        'backgroundWallMsMax': 6.0 if single_outcome == 'timeout' else 0.0,
+        'backgroundWorkerCpuMsMax': 7.0 if single_outcome == 'timeout' else 0.0,
+        'timeoutCount': 1 if single_outcome == 'timeout' else 0,
+        'backgroundFinished': 1 if single_outcome == 'timeout' else 0,
+        'failed': 0,
+        'activeWorkersPeak': 1,
+        'maxWorkers': 2,
+        'activeWorkers': 0,
+        'backgroundWallMsTotal': 0.0,
+        'backgroundWorkerCpuMsTotal': 0.0,
+    }
+    return {
+        'maxWorkers': 2,
+        'timeoutSeconds': 0.15,
+        'memoryHighWaterGrowthBytes': high_water,
+        'hot': {
+            'firstOutcome': 'completed',
+            'outcomes': ['completed'] * 20,
+            'samplesMs': [1.0] * 20,
+            'digest': 'sha256:hot',
+            'timeoutCount': 0,
+            'rejectedCount': 0,
+            'activeWorkers': 0,
+        },
+        'single': single,
+        'concurrent': {
+            'maxWorkers': 2,
+            'activeWorkersPeak': 2,
+            'backgroundFinished': 0,
+            'timeoutCount': 0,
+            'activeWorkers': 0,
+            'outcomes': ['completed'] * 5,
+            'backgroundWallMsMax': 0.0,
+            'backgroundWorkerCpuMsMax': 0.0,
+            'backgroundWallMsTotal': 0.0,
+            'backgroundWorkerCpuMsTotal': 0.0,
+            'maxWaitMs': 5.0,
+        },
+        'forced': {
+            'timeout': {
+                'outcome': 'timeout',
+                'timeoutCount': 1,
+                'backgroundFinished': 1,
+                'activeWorkers': 0,
+                'backgroundWallMsMax': 2.0,
+                'waitedMs': 10.0,
+            },
+            'rejection': {
+                'rejectedImmediately': 3,
+                'rejectedCount': 3,
+                'completed': 2,
+                'activeWorkers': 0,
+                'backgroundFinished': 0,
+                'outcomes': ['completed', 'completed'],
+            },
+        },
+    }
+
+
+def test_benchmark_prepare_probe_error_allows_only_explicit_baseline():
+    bench = _load_benchmark_module()
+    errors = []
+
+    def fail(name, message):
+        errors.append(f'{name}: {message}')
+
+    error = ImportError('missing memory_prepare')
+    assert bench.handle_prepare_probe_error(error, 'baseline', fail) == repr(error)
+    assert errors == []
+    assert bench.handle_prepare_probe_error(error, 'candidate', fail) is None
+    assert errors == [f'prepare_bounds: probe unavailable: {error!r}']
+
+
+def test_benchmark_prepare_bounds_separates_forced_checks_and_hwm():
+    bench = _load_benchmark_module()
+    errors = []
+    recorded = []
+
+    def fail(name, message):
+        errors.append(f'{name}: {message}')
+
+    def record(name, values):
+        recorded.append((name, values))
+
+    metrics = _prepare_bounds_metrics()
+    assert bench.validate_prepare_bounds(metrics, 'sha256:hot', record, fail) is True
+    assert errors == []
+    assert any(name == 'prepare_runner_hot' for name, _ in recorded)
+
+    unavailable = _prepare_bounds_metrics(high_water=None)
+    assert bench.validate_prepare_bounds(unavailable, 'sha256:hot', record, fail) is False
+    assert any('memory high-water measurement unavailable' in error for error in errors)
+
+    errors.clear()
+    timeout_metrics = _prepare_bounds_metrics(single_outcome='timeout')
+    assert bench.validate_prepare_bounds(timeout_metrics, 'sha256:hot', record, fail) is True
+    assert errors == []
+
+    errors.clear()
+    broken_forced = _prepare_bounds_metrics()
+    broken_forced['forced']['rejection']['rejectedImmediately'] = 2
+    assert bench.validate_prepare_bounds(broken_forced, 'sha256:hot', record, fail) is False
+    assert any('forced rejection accounting mismatch' in error for error in errors)
+
+    errors.clear()
+    broken_timeout = _prepare_bounds_metrics()
+    broken_timeout['forced']['timeout']['backgroundWallMsMax'] = 0.0
+    assert bench.validate_prepare_bounds(broken_timeout, 'sha256:hot', record, fail) is False
+    assert any('forced timeout accounting mismatch' in error for error in errors)
+
+    errors.clear()
+    over_hwm = _prepare_bounds_metrics(high_water=192 * 1024 * 1024 + 1)
+    assert bench.validate_prepare_bounds(over_hwm, 'sha256:hot', record, fail) is False
+    assert any('memory high-water growth exceeded 192 MiB' in error for error in errors)
+
+    errors.clear()
+    broken_concurrent = _prepare_bounds_metrics()
+    broken_concurrent['concurrent']['backgroundFinished'] = 1
+    assert bench.validate_prepare_bounds(broken_concurrent, 'sha256:hot', record, fail) is False
+    assert any('concurrent background completion mismatch' in error for error in errors)
 
 
 def test_benchmark_cross_side_digest_mismatch_fails_despite_passing_local_checks():

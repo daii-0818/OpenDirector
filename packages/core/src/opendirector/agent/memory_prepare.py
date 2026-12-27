@@ -32,10 +32,14 @@ def process_high_water_bytes() -> int | None:
 @dataclass
 class _PrepareCall:
     done: bool = False
+    started: bool = False
     timed_out: bool = False
     abandoned: bool = False
+    cancel_accounted: bool = False
+    deadline: float | None = None
     timeout_wall: float | None = None
     abandon_wall: float | None = None
+    finished_wall: float | None = None
     outcome: str = 'completed'
     context: Any = None
     error: BaseException | None = None
@@ -113,13 +117,21 @@ class MemoryPrepareRunner:
             error=call.error,
         )
 
+    def _mark_timeout_locked(self, call: _PrepareCall, wall: float | None) -> None:
+        if call.timed_out:
+            return
+        call.timed_out = True
+        call.timeout_wall = wall
+        self._timeouts += 1
+
     def _release_cancelled_future(self, call: _PrepareCall, future: asyncio.Future) -> None:
         if not future.cancelled():
             return
         with self._lock:
-            if call.done:
+            if call.done or call.started:
                 return
             call.done = True
+            call.outcome = 'cancelled'
             self._active -= 1
             self._slots.release()
 
@@ -127,6 +139,7 @@ class MemoryPrepareRunner:
         with self._lock:
             if call.done:
                 return
+            call.started = True
         started = time.perf_counter()
         cpu_started = time.thread_time()
         context = None
@@ -137,23 +150,26 @@ class MemoryPrepareRunner:
         except BaseException as exc:
             error = exc
             outcome = 'failed'
-        wall_ms = (time.perf_counter() - started) * 1000
-        cpu_ms = (time.thread_time() - cpu_started) * 1000
-        high_water = process_high_water_bytes()
+        finished_wall = time.perf_counter()
         residual = None
         background = False
         with self._lock:
+            wall_ms = (finished_wall - started) * 1000
+            cpu_ms = (time.thread_time() - cpu_started) * 1000
             call.done = True
+            call.finished_wall = finished_wall
             call.outcome = outcome
             call.context = context
             call.error = error
             call.wall_ms = wall_ms
             call.cpu_ms = cpu_ms
+            if call.deadline is not None and finished_wall > call.deadline and not call.abandoned:
+                self._mark_timeout_locked(call, call.deadline)
             background = call.timed_out or call.abandoned
             if background:
-                marker = call.timeout_wall if call.timed_out else call.abandon_wall
+                marker = call.abandon_wall if call.abandoned else call.timeout_wall
                 marker = marker if marker is not None else started
-                residual = max(0.0, (time.perf_counter() - marker) * 1000)
+                residual = max(0.0, (finished_wall - marker) * 1000)
                 self._background_finished += 1
                 self._background_wall_total += residual
                 self._background_wall_max = max(self._background_wall_max, residual)
@@ -164,6 +180,7 @@ class MemoryPrepareRunner:
             else:
                 self._failed += 1
             self._active -= 1
+            high_water = process_high_water_bytes()
             if high_water is not None and (
                 self._memory_high_water is None or high_water > self._memory_high_water
             ):
@@ -190,13 +207,13 @@ class MemoryPrepareRunner:
                 active = self._active
                 snapshot = self._snapshot_locked()
             return MemoryPrepareResult(outcome='rejected', active_workers=active, metrics=snapshot)
-        call = _PrepareCall()
+        started = time.perf_counter()
+        call = _PrepareCall(deadline=started + max(0.0, timeout))
         with self._lock:
             self._dispatches += 1
             self._active += 1
             self._active_peak = max(self._active_peak, self._active)
             active = self._active
-        started = time.perf_counter()
         try:
             future = asyncio.get_running_loop().run_in_executor(
                 None, self._run, call, target, args, kwargs, dict(fields or {}))
@@ -207,19 +224,22 @@ class MemoryPrepareRunner:
             raise
         future.add_done_callback(lambda done: self._release_cancelled_future(call, done))
         try:
-            await asyncio.wait_for(asyncio.shield(future), timeout)
+            remaining = max(0.0, (call.deadline or started) - time.perf_counter())
+            await asyncio.wait_for(asyncio.shield(future), remaining)
         except TimeoutError:
             waited_ms = (time.perf_counter() - started) * 1000
             with self._lock:
                 if call.done:
                     active = self._active
                     snapshot = self._snapshot_locked()
-                    if call.outcome == 'completed':
-                        return self._result_from_call(call, waited_ms, 'completed', active, snapshot)
-                    return self._result_from_call(call, waited_ms, 'failed', active, snapshot)
-                call.timed_out = True
-                call.timeout_wall = time.perf_counter()
-                self._timeouts += 1
+                    if call.timed_out or (
+                        call.finished_wall is not None and call.finished_wall > (call.deadline or started)
+                    ):
+                        self._mark_timeout_locked(call, call.deadline)
+                        return self._result_from_call(call, waited_ms, 'timeout', active, snapshot)
+                    outcome = 'completed' if call.outcome == 'completed' else 'failed'
+                    return self._result_from_call(call, waited_ms, outcome, active, snapshot)
+                self._mark_timeout_locked(call, time.perf_counter())
                 active = self._active
                 snapshot = self._snapshot_locked()
             return MemoryPrepareResult(
@@ -231,14 +251,18 @@ class MemoryPrepareRunner:
                     call.abandoned = True
                     call.abandon_wall = time.perf_counter()
                     self._cancelled += 1
+                elif call.outcome == 'cancelled' and not call.cancel_accounted:
+                    call.cancel_accounted = True
+                    self._cancelled += 1
             raise
         waited_ms = (time.perf_counter() - started) * 1000
         with self._lock:
             active = self._active
             snapshot = self._snapshot_locked()
-            if call.outcome == 'completed':
-                return self._result_from_call(call, waited_ms, 'completed', active, snapshot)
-            return self._result_from_call(call, waited_ms, 'failed', active, snapshot)
+            if call.timed_out:
+                return self._result_from_call(call, waited_ms, 'timeout', active, snapshot)
+            outcome = 'completed' if call.outcome == 'completed' else 'failed'
+            return self._result_from_call(call, waited_ms, outcome, active, snapshot)
 
 
 DEFAULT_RUNNER = MemoryPrepareRunner(MAX_PREPARE_WORKERS)
