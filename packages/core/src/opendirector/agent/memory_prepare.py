@@ -50,7 +50,6 @@ class MemoryPrepareResult:
     waited_ms: float = 0.0
     wall_ms: float | None = None
     cpu_ms: float | None = None
-    residual_wall_ms: float | None = None
     active_workers: int = 0
     metrics: dict[str, Any] | None = None
     error: BaseException | None = None
@@ -102,14 +101,13 @@ class MemoryPrepareRunner:
             return self._snapshot_locked()
 
     def _result_from_call(self, call: _PrepareCall, waited_ms: float, outcome: str,
-                          active: int, snapshot: dict[str, Any], residual_out: float | None = None) -> MemoryPrepareResult:
+                          active: int, snapshot: dict[str, Any]) -> MemoryPrepareResult:
         return MemoryPrepareResult(
             context=call.context if outcome == 'completed' else None,
             outcome=outcome,
             waited_ms=round(waited_ms, 3),
             wall_ms=round(call.wall_ms, 3) if call.wall_ms is not None else None,
             cpu_ms=round(call.cpu_ms, 3) if call.cpu_ms is not None else None,
-            residual_wall_ms=round(residual_out, 3) if residual_out is not None else None,
             active_workers=active,
             metrics=snapshot,
             error=call.error,

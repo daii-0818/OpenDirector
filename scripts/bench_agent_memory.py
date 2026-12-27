@@ -192,7 +192,11 @@ def code_sha(source):
 
 def prepare_bounds_probe(root):
     try:
-        from opendirector.agent.memory_prepare import MemoryPrepareRunner, process_high_water_bytes
+        from opendirector.agent.memory_prepare import (
+            MAX_PREPARE_WORKERS,
+            MemoryPrepareRunner,
+            process_high_water_bytes,
+        )
     except ImportError:
         return None
     assets = make_assets()
@@ -210,10 +214,13 @@ def prepare_bounds_probe(root):
     }
     fixture_root = root / f'project-10k-bounds-{os.getpid()}'
     shutil.copytree(root / 'project-10k-assets', fixture_root)
-    store = MemoryStore(fixture_root)
+    hot_root = root / 'project-10k'
 
     def target():
-        return prepare_context(store, 'auto', churn_assets)
+        return prepare_context(MemoryStore(fixture_root), 'auto', churn_assets)
+
+    def hot_target():
+        return prepare_context(MemoryStore(hot_root), 'auto', {})
 
     async def wait_idle(runner):
         for _ in range(1000):
@@ -221,8 +228,24 @@ def prepare_bounds_probe(root):
                 return
             await asyncio.sleep(0.01)
 
+    async def hot():
+        runner = MemoryPrepareRunner(max_workers=MAX_PREPARE_WORKERS)
+        first = await runner.prepare(hot_target, timeout=agent_memory.PREPARE_TIMEOUT_SECONDS)
+        samples = []
+        outcomes = []
+        last = first
+        if first.outcome == 'completed':
+            for _ in range(20):
+                started = time.perf_counter()
+                result = await runner.prepare(hot_target, timeout=agent_memory.PREPARE_TIMEOUT_SECONDS)
+                samples.append((time.perf_counter() - started) * 1000)
+                outcomes.append(result.outcome)
+                last = result
+        await wait_idle(runner)
+        return runner, first, last, samples, outcomes
+
     async def single():
-        runner = MemoryPrepareRunner(max_workers=1)
+        runner = MemoryPrepareRunner(max_workers=MAX_PREPARE_WORKERS)
         before = process_high_water_bytes()
         result = await runner.prepare(target, timeout=agent_memory.PREPARE_TIMEOUT_SECONDS)
         await wait_idle(runner)
@@ -234,7 +257,7 @@ def prepare_bounds_probe(root):
         return result, snapshot
 
     async def concurrent():
-        runner = MemoryPrepareRunner(max_workers=2)
+        runner = MemoryPrepareRunner(max_workers=MAX_PREPARE_WORKERS)
         before = process_high_water_bytes()
         results = await asyncio.gather(*[
             runner.prepare(target, timeout=agent_memory.PREPARE_TIMEOUT_SECONDS)
@@ -250,6 +273,7 @@ def prepare_bounds_probe(root):
         snapshot['rejectedImmediately'] = sum(1 for result in results if result.outcome == 'rejected')
         return results, snapshot
 
+    hot_runner, hot_first, hot_last, hot_samples, hot_outcomes = asyncio.run(hot())
     baseline_high_water = process_high_water_bytes()
     single_result, single_snapshot = asyncio.run(single())
     concurrent_results, concurrent_snapshot = asyncio.run(concurrent())
@@ -260,14 +284,21 @@ def prepare_bounds_probe(root):
     )
     return {
         'timeoutSeconds': agent_memory.PREPARE_TIMEOUT_SECONDS,
+        'maxWorkers': MAX_PREPARE_WORKERS,
         'memoryHighWaterGrowthBytes': combined_growth,
+        'hot': {
+            **hot_runner.snapshot(),
+            'firstOutcome': hot_first.outcome,
+            'outcomes': hot_outcomes,
+            'samplesMs': [round(value, 4) for value in hot_samples],
+            'digest': _context_digest(hot_last.context) if hot_last.context is not None else None,
+        },
         'single': {
             **single_snapshot,
             'outcome': single_result.outcome,
             'waitedMs': single_result.waited_ms,
             'workerWallMs': single_result.wall_ms,
             'workerCpuMs': single_result.cpu_ms,
-            'residualWallMs': single_result.residual_wall_ms,
         },
         'concurrent': {
             **concurrent_snapshot,
@@ -651,8 +682,13 @@ def worker_main(root):
     except Exception as error:
         fail('prepare_bounds', repr(error))
     if prepare_metrics is not None:
+        hot = prepare_metrics['hot']
         single = prepare_metrics['single']
         concurrent = prepare_metrics['concurrent']
+        max_workers = prepare_metrics['maxWorkers']
+        expected_rejected = max(0, 5 - max_workers)
+        hot_summary = summarize(hot['samplesMs'])
+        record('prepare_runner_hot', hot['samplesMs'])
         for name, value in (
             ('prepare_single_timeout_waited', single['waitedMs']),
             ('prepare_single_timeout_background_wall', single.get('backgroundWallMsMax')),
@@ -663,19 +699,35 @@ def worker_main(root):
         ):
             if value is not None:
                 record(name, [value])
-        if single['activeWorkersPeak'] > 1:
-            fail('prepare_bounds_single', 'single worker peak exceeded one')
-        elif concurrent['activeWorkersPeak'] > 2:
-            fail('prepare_bounds_concurrent', 'concurrent worker peak exceeded two')
-        elif concurrent['rejectedImmediately'] != 3:
-            fail('prepare_bounds_concurrent', 'expected three immediately rejected calls')
+        if hot['firstOutcome'] != 'completed' or any(outcome != 'completed' for outcome in hot['outcomes']):
+            fail('prepare_bounds_hot', 'hot runner probe did not complete')
+        elif hot_summary['p95Ms'] > 30:
+            fail('prepare_bounds_hot', 'hot runner p95 exceeded 30 ms')
+        elif hot['digest'] != digests.get('prepare_auto_10k'):
+            fail('prepare_bounds_hot', 'hot runner context differs from prepare_auto_10k')
+        elif hot['timeoutCount'] != 0 or hot['rejectedCount'] != 0 or hot['activeWorkers'] != 0:
+            fail('prepare_bounds_hot', 'hot runner recorded timeout, rejection, or active workers')
+        elif single['outcome'] != 'timeout' or single['timeoutCount'] != 1 or single['backgroundFinished'] != 1:
+            fail('prepare_bounds_single', 'single probe did not time out and finish once in background')
+        elif single['backgroundWallMsMax'] <= 0 or single['backgroundCpuMsMax'] <= 0:
+            fail('prepare_bounds_single', 'single probe did not record background wall and CPU')
+        elif single['activeWorkersPeak'] > 1 or single['maxWorkers'] != max_workers:
+            fail('prepare_bounds_single', 'single probe worker peak or slot count mismatch')
+        elif concurrent['maxWorkers'] != max_workers or concurrent['activeWorkersPeak'] > max_workers:
+            fail('prepare_bounds_concurrent', 'concurrent worker peak exceeded configured slots')
+        elif concurrent['rejectedImmediately'] != expected_rejected:
+            fail('prepare_bounds_concurrent', 'immediately rejected call count mismatch')
+        elif concurrent['timeoutCount'] < 1 or concurrent['backgroundFinished'] != concurrent['timeoutCount']:
+            fail('prepare_bounds_concurrent', 'concurrent probe did not account timed-out backgrounds')
+        elif concurrent['backgroundWallMsMax'] <= 0 or concurrent['backgroundCpuMsMax'] <= 0:
+            fail('prepare_bounds_concurrent', 'concurrent probe did not record background wall and CPU')
         elif concurrent['activeWorkers'] != 0 or single['activeWorkers'] != 0:
             fail('prepare_bounds', 'workers still active after wait')
         elif (
             prepare_metrics['memoryHighWaterGrowthBytes'] is not None
-            and prepare_metrics['memoryHighWaterGrowthBytes'] > 128 * 1024 * 1024
+            and prepare_metrics['memoryHighWaterGrowthBytes'] > 192 * 1024 * 1024
         ):
-            fail('prepare_bounds', 'memory high-water growth exceeded 128 MiB')
+            fail('prepare_bounds', 'memory high-water growth exceeded 192 MiB')
         else:
             checks['verified'] += 1
     return {

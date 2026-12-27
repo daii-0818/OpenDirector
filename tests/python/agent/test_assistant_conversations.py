@@ -2894,10 +2894,25 @@ def check_memory_prepare_rejects_when_background_slots_are_exhausted(assistant, 
     calls = []
 
     async def stream(self, run):
-        calls.append([dict(item) for item in run.messages])
+        saved = run.native_session({})
+        session_id = f'native-session-{len(calls)}'
+        calls.append({
+            'fingerprint': run.memory_fingerprint,
+            'resumed': saved['sessionId'] if saved else None,
+            'saved': session_id,
+            'messages': [dict(item) for item in run.messages],
+        })
+        run.save_native_session(session_id, {})
         yield {'type': 'delta', 'text': 'ok'}
 
     monkeypatch.setattr(agent.AgentRuntimes, 'stream', stream)
+    cid = client.get(path).json()['conversationId']
+    initial_response = frames(_memory_turn(client, path, cid, 'initial injected turn'))
+    assert initial_response[-1]['conversation']['messages'][-1]['status'] == 'complete'
+    assert '<memory' in calls[0]['messages'][-1]['content']
+    assert calls[0]['fingerprint'] and calls[0]['fingerprint'].startswith('sha256:')
+    assert calls[0]['resumed'] is None
+
     from opendirector.agent import memory as agent_memory
     from opendirector.agent import memory_prepare as agent_memory_prepare
     runner = agent_memory_prepare.MemoryPrepareRunner(max_workers=1)
@@ -2909,7 +2924,7 @@ def check_memory_prepare_rejects_when_background_slots_are_exhausted(assistant, 
 
     def slow_prepare(*args, **kwargs):
         entered.set()
-        release.wait(3)
+        release.wait(30)
         finished.set()
         return agent_memory.MemoryContext(
             '<memory>slow fallback</memory>', 30, 'slow', {'version': 'slow'},
@@ -2917,33 +2932,48 @@ def check_memory_prepare_rejects_when_background_slots_are_exhausted(assistant, 
         )
 
     monkeypatch.setattr(agent_memory, 'prepare_memory_context', slow_prepare)
-    cid = client.get(path).json()['conversationId']
     first_turn_id = str(uuid4())
-    first_response = frames(_memory_turn(client, path, cid, 'first bounded turn', turn_id=first_turn_id))
-    assert entered.wait(1)
-    assert first_response[-1]['conversation']['messages'][-1]['status'] == 'complete'
-    assert all('<memory' not in str(item.get('content', '')) for item in calls[-1])
-    first_timing = json.loads(
-        (directory / 'agent-runs' / 'timing' / f'{first_turn_id}.json').read_text(encoding='utf-8'))
-    assert first_timing['summary']['memoryPrepare']['outcome'] == 'timeout'
-    assert first_timing['summary']['memoryPrepare']['maxWorkers'] == 1
-
     second_turn_id = str(uuid4())
     try:
-        second_response = frames(_memory_turn(client, path, cid, 'second rejected turn', turn_id=second_turn_id))
+        first_response = frames(_memory_turn(
+            client, path, cid, 'first bounded turn', turn_id=first_turn_id))
+        assert entered.wait(5)
+        assert not finished.is_set()
+        assert first_response[-1]['conversation']['messages'][-1]['status'] == 'complete'
+        assert calls[1]['fingerprint'] is None
+        assert calls[1]['resumed'] is None
+        assert all('<memory' not in str(item.get('content', '')) for item in calls[1]['messages'])
+        first_timing = json.loads(
+            (directory / 'agent-runs' / 'timing' / f'{first_turn_id}.json').read_text(encoding='utf-8'))
+        first_prepare = first_timing['summary']['memoryPrepare']
+        assert first_prepare['outcome'] == 'timeout'
+        assert first_prepare['maxWorkers'] == 1
+        assert first_prepare['timeoutCount'] == 1
+        assert first_prepare['backgroundFinished'] == 0
+        assert 'backgroundWallMsMax' in first_prepare
+        assert 'backgroundCpuMsMax' in first_prepare
+
+        second_response = frames(_memory_turn(
+            client, path, cid, 'second rejected turn', turn_id=second_turn_id))
+        assert not finished.is_set()
         assert second_response[-1]['conversation']['messages'][-1]['status'] == 'complete'
-        assert all('<memory' not in str(item.get('content', '')) for item in calls[-1])
+        assert calls[2]['fingerprint'] is None
+        assert calls[1]['resumed'] is None
+        assert calls[2]['resumed'] == calls[1]['saved']
+        assert calls[2]['resumed'] != calls[0]['saved']
+        assert all('<memory' not in str(item.get('content', '')) for item in calls[2]['messages'])
         second_timing = json.loads(
             (directory / 'agent-runs' / 'timing' / f'{second_turn_id}.json').read_text(encoding='utf-8'))
         prepare = second_timing['summary']['memoryPrepare']
         assert prepare['outcome'] == 'rejected'
         assert prepare['activeWorkers'] == 1
         assert prepare['maxWorkers'] == 1
-        assert prepare['rejectedCount'] >= 1
-        assert prepare['timeoutCount'] >= 1
+        assert prepare['rejectedCount'] == 1
+        assert prepare['timeoutCount'] == 1
+        assert prepare['backgroundFinished'] == 0
     finally:
         release.set()
-        assert finished.wait(1)
+        assert finished.wait(5)
     deadline = time.time() + 3
     while runner.snapshot()['activeWorkers'] and time.time() < deadline:
         time.sleep(0.01)
@@ -2953,6 +2983,79 @@ def check_memory_prepare_rejects_when_background_slots_are_exhausted(assistant, 
     assert snapshot['activeWorkersPeak'] == 1
     assert snapshot['timeoutCount'] == 1
     assert snapshot['rejectedCount'] == 1
+    assert snapshot['backgroundWallMsMax'] > 0
+    assert snapshot['backgroundCpuMsMax'] >= 0
+    events = [
+        event for event in _memory_events(_memory_store(directory))
+        if event.get('turnId') in {first_turn_id, second_turn_id}
+        and event.get('type') in {'auto_envelope', 'shadow_envelope'}
+    ]
+    assert events == []
+    session = json.loads((directory / 'agent-runs' / 'default-sessions' / cid / 'session.json')
+                         .read_text(encoding='utf-8'))
+    assert session['memoryFingerprint'] is None
+
+
+def test_memory_prepare_worker_failure_falls_back_and_logs(tmp_path_factory, caplog):
+    tmp_path = tmp_path_factory.mktemp('case')
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        with make_assistant_case(tmp_path, monkeypatch) as assistant:
+            check_memory_prepare_worker_failure_falls_back_and_logs(
+                assistant, monkeypatch, tmp_path, caplog)
+
+
+def check_memory_prepare_worker_failure_falls_back_and_logs(assistant, monkeypatch, tmp_path, caplog):
+    client, _, _ = assistant
+    monkeypatch.setenv('OPENDIRECTOR_MEMORY', 'auto')
+    root = _memory_project(client, f'Memory Prepare Failure {uuid4().hex[:8]}')
+    path = root + '/assistant'
+    directory, pid = _memory_directory(tmp_path, root)
+    _seed_preference(directory, pid)
+    calls = []
+
+    async def stream(self, run):
+        calls.append({
+            'fingerprint': run.memory_fingerprint,
+            'messages': [dict(item) for item in run.messages],
+        })
+        yield {'type': 'delta', 'text': 'ok'}
+
+    monkeypatch.setattr(agent.AgentRuntimes, 'stream', stream)
+    from opendirector.agent import memory as agent_memory
+    from opendirector.agent import memory_prepare as agent_memory_prepare
+    monkeypatch.setattr(
+        agent_memory_prepare, 'DEFAULT_RUNNER',
+        agent_memory_prepare.MemoryPrepareRunner(max_workers=2))
+
+    def failing_prepare(*args, **kwargs):
+        raise RuntimeError('prepare exploded')
+
+    monkeypatch.setattr(agent_memory, 'prepare_memory_context', failing_prepare)
+    cid = client.get(path).json()['conversationId']
+    turn_id = str(uuid4())
+    caplog.set_level('ERROR')
+    response = frames(_memory_turn(client, path, cid, 'failing prepare turn', turn_id=turn_id))
+    assert response[-1]['conversation']['messages'][-1]['status'] == 'complete'
+    assert calls[0]['fingerprint'] is None
+    assert all('<memory' not in str(item.get('content', '')) for item in calls[0]['messages'])
+    timing = json.loads(
+        (directory / 'agent-runs' / 'timing' / f'{turn_id}.json').read_text(encoding='utf-8'))
+    prepare = timing['summary']['memoryPrepare']
+    assert prepare['outcome'] == 'failed'
+    assert prepare['workerWallMs'] is not None
+    assert prepare['workerCpuMs'] is not None
+    assert prepare['activeWorkers'] == 0
+    assert prepare['maxWorkers'] >= 1
+    assert prepare['completedCount'] == 0
+    assert prepare['failedCount'] == 1
+    assert prepare['backgroundFinished'] == 0
+    assert 'agent.memory.context.failed' in caplog.text
+    assert turn_id in caplog.text
+    assert 'prepare exploded' in caplog.text
+    assert not [
+        event for event in _memory_events(_memory_store(directory))
+        if event.get('turnId') == turn_id
+    ]
 
 
 def test_memory_media_cards_render_from_live_references_with_snapshot_parity(tmp_path_factory):

@@ -781,6 +781,8 @@ def test_memory_prepare_runner_caps_workers_and_accounts_background_finish(caplo
     first = asyncio.run(scenario())
     snapshot = runner.snapshot()
     assert first.active_workers == 1
+    assert first.metrics['timeoutCount'] == 1
+    assert first.metrics['backgroundFinished'] == 0
     assert snapshot['maxWorkers'] == 1
     assert snapshot['activeWorkers'] == 0
     assert snapshot['activeWorkersPeak'] == 1
