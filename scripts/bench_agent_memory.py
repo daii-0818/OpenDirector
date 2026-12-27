@@ -1012,6 +1012,7 @@ def merge_results(results):
         result['rendererVersion'] for result in results if result.get('rendererVersion')
     })
     dirty_values = [result.get('worktreeDirty') for result in results]
+    raw_kinds = [result.get('sourceKind') for result in results]
     source_kinds = sorted({
         result.get('sourceKind') for result in results if result.get('sourceKind')
     })
@@ -1024,21 +1025,26 @@ def merge_results(results):
     provenance_errors = []
     source_kind = source_kinds[0] if len(source_kinds) == 1 else (source_kinds or None)
     if results:
-        if len(source_kinds) != 1:
+        if any(kind not in ('git', 'archive') for kind in raw_kinds):
+            provenance_errors.append('sourceKind missing or unknown across workers')
+        if len(set(raw_kinds)) != 1:
             provenance_errors.append('sourceKind inconsistent across workers')
-        elif source_kind == 'git':
-            if len(code_shas) != 1:
-                provenance_errors.append('codeSha inconsistent across workers')
-            if source_digests:
+        merged_kind = raw_kinds[0] if len(set(raw_kinds)) == 1 else None
+        if merged_kind == 'git':
+            if (any(not result.get('codeSha') for result in results)
+                    or len({result.get('codeSha') for result in results}) != 1):
+                provenance_errors.append('codeSha missing or inconsistent across workers')
+            if any(result.get('sourceDigest') is not None for result in results):
                 provenance_errors.append('archive sourceDigest set for git source')
-            if any(value is not False for value in dirty_values):
+            if any(result.get('worktreeDirty') is not False for result in results):
                 provenance_errors.append('git worktreeDirty missing or dirty across workers')
-        elif source_kind == 'archive':
-            if len(source_digests) != 1:
-                provenance_errors.append('sourceDigest inconsistent across workers')
-            if code_shas:
+        elif merged_kind == 'archive':
+            if (any(not result.get('sourceDigest') for result in results)
+                    or len({result.get('sourceDigest') for result in results}) != 1):
+                provenance_errors.append('sourceDigest missing or inconsistent across workers')
+            if any(result.get('codeSha') is not None for result in results):
                 provenance_errors.append('codeSha set for archive source')
-            if any(value is not None for value in dirty_values):
+            if any(result.get('worktreeDirty') is not None for result in results):
                 provenance_errors.append('archive worktreeDirty set across workers')
     return {
         'roles': roles,

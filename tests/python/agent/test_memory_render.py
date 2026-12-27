@@ -1800,6 +1800,26 @@ def test_benchmark_merged_provenance_mismatch_is_counted_as_error():
     ])
     assert mixed_dirty['provenanceErrors']
     assert bench.result_errors(mixed_dirty, None, []) > 0
+    missing_sha = bench.merge_results([
+        side(code_sha='a' * 40, dirty=False),
+        side(code_sha=None, dirty=False),
+    ])
+    assert missing_sha['provenanceErrors']
+    archive_mismatch = bench.merge_results([
+        side(kind='archive', digest='sha256:' + 'a' * 64),
+        side(kind='archive', digest='sha256:' + 'b' * 64),
+    ])
+    assert archive_mismatch['provenanceErrors']
+    archive_missing = bench.merge_results([
+        side(kind='archive', digest='sha256:' + 'a' * 64),
+        side(kind='archive', digest=None),
+    ])
+    assert archive_missing['provenanceErrors']
+    unknown_kind = bench.merge_results([
+        side(code_sha='a' * 40, dirty=False, kind='unknown'),
+    ])
+    assert unknown_kind['provenanceErrors']
+    assert bench.result_errors(unknown_kind, None, []) > 0
 
 
 def _prepare_bounds_metrics(*, single_outcome='completed', high_water=1024):
