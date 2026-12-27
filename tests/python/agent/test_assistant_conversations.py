@@ -2951,7 +2951,7 @@ def check_memory_prepare_rejects_when_background_slots_are_exhausted(assistant, 
         assert first_prepare['timeoutCount'] == 1
         assert first_prepare['backgroundFinished'] == 0
         assert 'backgroundWallMsMax' in first_prepare
-        assert 'backgroundCpuMsMax' in first_prepare
+        assert 'backgroundWorkerCpuMsMax' in first_prepare
 
         second_response = frames(_memory_turn(
             client, path, cid, 'second rejected turn', turn_id=second_turn_id))
@@ -2984,7 +2984,7 @@ def check_memory_prepare_rejects_when_background_slots_are_exhausted(assistant, 
     assert snapshot['timeoutCount'] == 1
     assert snapshot['rejectedCount'] == 1
     assert snapshot['backgroundWallMsMax'] > 0
-    assert snapshot['backgroundCpuMsMax'] >= 0
+    assert snapshot['backgroundWorkerCpuMsMax'] >= 0
     events = [
         event for event in _memory_events(_memory_store(directory))
         if event.get('turnId') in {first_turn_id, second_turn_id}

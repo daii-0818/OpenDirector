@@ -190,6 +190,19 @@ def code_sha(source):
     return value if completed.returncode == 0 and value else None
 
 
+def worktree_dirty(source):
+    try:
+        completed = subprocess.run(
+            ['git', '-C', str(source), 'status', '--porcelain'],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return bool(completed.stdout.strip())
+
+
 def prepare_bounds_probe(root):
     try:
         from opendirector.agent.memory_prepare import (
@@ -692,10 +705,10 @@ def worker_main(root):
         for name, value in (
             ('prepare_single_timeout_waited', single['waitedMs']),
             ('prepare_single_timeout_background_wall', single.get('backgroundWallMsMax')),
-            ('prepare_single_timeout_background_cpu', single.get('backgroundCpuMsMax')),
+            ('prepare_single_timeout_background_cpu', single.get('backgroundWorkerCpuMsMax')),
             ('prepare_concurrent_max_waited', concurrent['maxWaitMs']),
             ('prepare_concurrent_background_wall_total', concurrent['backgroundWallMsTotal']),
-            ('prepare_concurrent_background_cpu_total', concurrent['backgroundCpuMsTotal']),
+            ('prepare_concurrent_background_cpu_total', concurrent['backgroundWorkerCpuMsTotal']),
         ):
             if value is not None:
                 record(name, [value])
@@ -709,7 +722,7 @@ def worker_main(root):
             fail('prepare_bounds_hot', 'hot runner recorded timeout, rejection, or active workers')
         elif single['outcome'] != 'timeout' or single['timeoutCount'] != 1 or single['backgroundFinished'] != 1:
             fail('prepare_bounds_single', 'single probe did not time out and finish once in background')
-        elif single['backgroundWallMsMax'] <= 0 or single['backgroundCpuMsMax'] <= 0:
+        elif single['backgroundWallMsMax'] <= 0 or single['backgroundWorkerCpuMsMax'] <= 0:
             fail('prepare_bounds_single', 'single probe did not record background wall and CPU')
         elif single['activeWorkersPeak'] > 1 or single['maxWorkers'] != max_workers:
             fail('prepare_bounds_single', 'single probe worker peak or slot count mismatch')
@@ -719,7 +732,7 @@ def worker_main(root):
             fail('prepare_bounds_concurrent', 'immediately rejected call count mismatch')
         elif concurrent['timeoutCount'] < 1 or concurrent['backgroundFinished'] != concurrent['timeoutCount']:
             fail('prepare_bounds_concurrent', 'concurrent probe did not account timed-out backgrounds')
-        elif concurrent['backgroundWallMsMax'] <= 0 or concurrent['backgroundCpuMsMax'] <= 0:
+        elif concurrent['backgroundWallMsMax'] <= 0 or concurrent['backgroundWorkerCpuMsMax'] <= 0:
             fail('prepare_bounds_concurrent', 'concurrent probe did not record background wall and CPU')
         elif concurrent['activeWorkers'] != 0 or single['activeWorkers'] != 0:
             fail('prepare_bounds', 'workers still active after wait')
@@ -730,8 +743,14 @@ def worker_main(root):
             fail('prepare_bounds', 'memory high-water growth exceeded 192 MiB')
         else:
             checks['verified'] += 1
+    dirty = worktree_dirty(SOURCE)
+    if dirty is None:
+        fail('worktree_clean', 'could not determine git worktree status')
+    elif dirty:
+        fail('worktree_clean', 'git worktree is dirty')
     return {
         'codeSha': code_sha(SOURCE),
+        'worktreeDirty': dirty,
         'rendererVersion': getattr(agent_memory, 'RENDERER_VERSION', None),
         'python': platform.python_version(),
         'loadAverage': list(os.getloadavg()),
@@ -788,10 +807,15 @@ def merge_results(results):
     renderer_versions = sorted({
         result['rendererVersion'] for result in results if result.get('rendererVersion')
     })
+    dirty_values = [result.get('worktreeDirty') for result in results]
     return {
         'codeSha': (
             code_shas[0] if len(code_shas) == 1
             else (code_shas or None)
+        ),
+        'worktreeDirty': (
+            any(dirty_values) if dirty_values and all(value is not None for value in dirty_values)
+            else None
         ),
         'rendererVersion': (
             renderer_versions[0] if len(renderer_versions) == 1

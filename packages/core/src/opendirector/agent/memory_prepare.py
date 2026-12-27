@@ -91,8 +91,8 @@ class MemoryPrepareRunner:
             'backgroundFinished': self._background_finished,
             'backgroundWallMsTotal': round(self._background_wall_total, 3),
             'backgroundWallMsMax': round(self._background_wall_max, 3),
-            'backgroundCpuMsTotal': round(self._background_cpu_total, 3),
-            'backgroundCpuMsMax': round(self._background_cpu_max, 3),
+            'backgroundWorkerCpuMsTotal': round(self._background_cpu_total, 3),
+            'backgroundWorkerCpuMsMax': round(self._background_cpu_max, 3),
             'memoryHighWaterBytes': self._memory_high_water,
         }
 
@@ -113,7 +113,20 @@ class MemoryPrepareRunner:
             error=call.error,
         )
 
+    def _release_cancelled_future(self, call: _PrepareCall, future: asyncio.Future) -> None:
+        if not future.cancelled():
+            return
+        with self._lock:
+            if call.done:
+                return
+            call.done = True
+            self._active -= 1
+            self._slots.release()
+
     def _run(self, call: _PrepareCall, target, args, kwargs, fields) -> None:
+        with self._lock:
+            if call.done:
+                return
         started = time.perf_counter()
         cpu_started = time.thread_time()
         context = None
@@ -161,7 +174,7 @@ class MemoryPrepareRunner:
         if background:
             field_text = ' '.join(f'{key}={value}' for key, value in (fields or {}).items())
             logger.warning(
-                'agent.memory.context.background_finished %s wall_ms=%.3f cpu_ms=%.3f '
+                'agent.memory.context.background_finished %s wall_ms=%.3f worker_cpu_ms=%.3f '
                 'residual_wall_ms=%.3f active_workers=%d active_workers_peak=%d timeout_count=%d '
                 'rejected_count=%d memory_high_water_bytes=%s',
                 field_text, wall_ms, cpu_ms, residual or 0.0, active,
@@ -192,8 +205,9 @@ class MemoryPrepareRunner:
                 self._active -= 1
                 self._slots.release()
             raise
+        future.add_done_callback(lambda done: self._release_cancelled_future(call, done))
         try:
-            await asyncio.wait_for(future, timeout)
+            await asyncio.wait_for(asyncio.shield(future), timeout)
         except TimeoutError:
             waited_ms = (time.perf_counter() - started) * 1000
             with self._lock:

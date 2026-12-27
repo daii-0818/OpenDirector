@@ -1979,8 +1979,8 @@ def agent_routes(projects, generation, configs, provider=None, *, active=None, e
                         'backgroundFinished': metrics.get('backgroundFinished'),
                         'backgroundWallMsTotal': metrics.get('backgroundWallMsTotal'),
                         'backgroundWallMsMax': metrics.get('backgroundWallMsMax'),
-                        'backgroundCpuMsTotal': metrics.get('backgroundCpuMsTotal'),
-                        'backgroundCpuMsMax': metrics.get('backgroundCpuMsMax'),
+                        'backgroundWorkerCpuMsTotal': metrics.get('backgroundWorkerCpuMsTotal'),
+                        'backgroundWorkerCpuMsMax': metrics.get('backgroundWorkerCpuMsMax'),
                         'memoryHighWaterBytes': metrics.get('memoryHighWaterBytes'),
                     }
                     if prepared.outcome == 'completed':

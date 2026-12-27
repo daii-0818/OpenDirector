@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import threading
@@ -793,12 +794,12 @@ def test_memory_prepare_runner_caps_workers_and_accounts_background_finish(caplo
     assert snapshot['backgroundFinished'] == 1
     assert snapshot['backgroundWallMsTotal'] > 0
     assert snapshot['backgroundWallMsMax'] > 0
-    assert snapshot['backgroundCpuMsTotal'] >= 0
-    assert snapshot['backgroundCpuMsMax'] >= 0
+    assert snapshot['backgroundWorkerCpuMsTotal'] >= 0
+    assert snapshot['backgroundWorkerCpuMsMax'] >= 0
     assert 'agent.memory.context.background_finished' in caplog.text
     assert 'turn_id=t1' in caplog.text
     assert 'wall_ms=' in caplog.text
-    assert 'cpu_ms=' in caplog.text
+    assert 'worker_cpu_ms=' in caplog.text
     assert 'residual_wall_ms=' in caplog.text
     assert 'active_workers=0' in caplog.text
     assert 'active_workers_peak=1' in caplog.text
@@ -880,6 +881,127 @@ def test_memory_prepare_runner_accounts_cancelled_worker_until_finished():
     assert snapshot['activeWorkers'] == 0
     assert snapshot['backgroundFinished'] == 1
     assert snapshot['completed'] == 1
+
+
+def test_memory_prepare_runner_queued_timeout_holds_slot_until_worker_finishes():
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+    blocker_entered = threading.Event()
+    blocker_release = threading.Event()
+    target_entered = threading.Event()
+
+    def blocker():
+        blocker_entered.set()
+        blocker_release.wait(5)
+
+    def target():
+        target_entered.set()
+        return 'queued'
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker_future = loop.run_in_executor(None, blocker)
+        for _ in range(300):
+            if blocker_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert blocker_entered.is_set()
+        timed_out = await runner.prepare(target, timeout=0.02)
+        assert timed_out.outcome == 'timeout'
+        assert not target_entered.is_set()
+        snapshot = runner.snapshot()
+        assert snapshot['activeWorkers'] == 1
+        assert snapshot['backgroundFinished'] == 0
+        rejected = await runner.prepare(lambda: 'rejected', timeout=1)
+        assert rejected.outcome == 'rejected'
+        blocker_release.set()
+        await blocker_future
+        for _ in range(300):
+            if runner.snapshot()['activeWorkers'] == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert target_entered.is_set()
+        follow_up = await runner.prepare(lambda: 'ok', timeout=1)
+        return timed_out, follow_up
+
+    try:
+        timed_out, follow_up = asyncio.run(scenario())
+    finally:
+        blocker_release.set()
+    snapshot = runner.snapshot()
+    assert timed_out.outcome == 'timeout'
+    assert follow_up.outcome == 'completed'
+    assert follow_up.context == 'ok'
+    assert snapshot['activeWorkers'] == 0
+    assert snapshot['activeWorkersPeak'] == 1
+    assert snapshot['timeoutCount'] == 1
+    assert snapshot['rejectedCount'] == 1
+    assert snapshot['cancelledCount'] == 0
+    assert snapshot['backgroundFinished'] == 1
+    assert snapshot['backgroundWallMsMax'] > 0
+
+
+def test_memory_prepare_runner_queued_cancel_holds_slot_until_worker_finishes():
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+    blocker_entered = threading.Event()
+    blocker_release = threading.Event()
+    target_entered = threading.Event()
+
+    def blocker():
+        blocker_entered.set()
+        blocker_release.wait(5)
+
+    def target():
+        target_entered.set()
+        return 'queued'
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker_future = loop.run_in_executor(None, blocker)
+        for _ in range(300):
+            if blocker_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert blocker_entered.is_set()
+        task = asyncio.create_task(runner.prepare(target, timeout=5))
+        for _ in range(300):
+            if runner.snapshot()['dispatches'] == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert runner.snapshot()['activeWorkers'] == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not target_entered.is_set()
+        snapshot = runner.snapshot()
+        assert snapshot['activeWorkers'] == 1
+        assert snapshot['cancelledCount'] == 1
+        assert snapshot['backgroundFinished'] == 0
+        blocker_release.set()
+        await blocker_future
+        for _ in range(300):
+            if runner.snapshot()['activeWorkers'] == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert target_entered.is_set()
+        follow_up = await runner.prepare(lambda: 'ok', timeout=1)
+        return follow_up
+
+    try:
+        follow_up = asyncio.run(scenario())
+    finally:
+        blocker_release.set()
+    snapshot = runner.snapshot()
+    assert follow_up.outcome == 'completed'
+    assert follow_up.context == 'ok'
+    assert snapshot['activeWorkers'] == 0
+    assert snapshot['activeWorkersPeak'] == 1
+    assert snapshot['cancelledCount'] == 1
+    assert snapshot['backgroundFinished'] == 1
+    assert snapshot['backgroundWallMsMax'] > 0
 
 
 def test_prepare_memory_context_reports_activation_counts_from_snapshot(tmp_path, monkeypatch):
