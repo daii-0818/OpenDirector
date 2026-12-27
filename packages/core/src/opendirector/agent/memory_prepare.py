@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import logging
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any, Mapping
+
+logger = logging.getLogger(__name__)
+
+MAX_PREPARE_WORKERS = 2
+
+
+def process_high_water_bytes() -> int | None:
+    try:
+        for line in Path('/proc/self/status').read_text(encoding='utf-8').splitlines():
+            if line.startswith('VmHWM:'):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import resource
+        value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        return value if sys.platform == 'darwin' else value * 1024
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+@dataclass
+class _PrepareCall:
+    done: bool = False
+    timed_out: bool = False
+    abandoned: bool = False
+    timeout_wall: float | None = None
+    abandon_wall: float | None = None
+    outcome: str = 'completed'
+    context: Any = None
+    error: BaseException | None = None
+    wall_ms: float | None = None
+    cpu_ms: float | None = None
+
+
+@dataclass(frozen=True)
+class MemoryPrepareResult:
+    context: Any = None
+    outcome: str = 'completed'
+    waited_ms: float = 0.0
+    wall_ms: float | None = None
+    cpu_ms: float | None = None
+    residual_wall_ms: float | None = None
+    active_workers: int = 0
+    metrics: dict[str, Any] | None = None
+    error: BaseException | None = None
+
+
+class MemoryPrepareRunner:
+    def __init__(self, max_workers: int = MAX_PREPARE_WORKERS):
+        if max_workers < 1:
+            raise ValueError('max_workers must be at least 1')
+        self.max_workers = max_workers
+        self._slots = threading.BoundedSemaphore(max_workers)
+        self._lock = threading.Lock()
+        self._active = 0
+        self._active_peak = 0
+        self._dispatches = 0
+        self._completed = 0
+        self._failed = 0
+        self._timeouts = 0
+        self._rejected = 0
+        self._cancelled = 0
+        self._background_finished = 0
+        self._background_wall_total = 0.0
+        self._background_wall_max = 0.0
+        self._background_cpu_total = 0.0
+        self._background_cpu_max = 0.0
+        self._memory_high_water = process_high_water_bytes()
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        return {
+            'maxWorkers': self.max_workers,
+            'activeWorkers': self._active,
+            'activeWorkersPeak': self._active_peak,
+            'dispatches': self._dispatches,
+            'completed': self._completed,
+            'failed': self._failed,
+            'timeoutCount': self._timeouts,
+            'rejectedCount': self._rejected,
+            'cancelledCount': self._cancelled,
+            'backgroundFinished': self._background_finished,
+            'backgroundWallMsTotal': round(self._background_wall_total, 3),
+            'backgroundWallMsMax': round(self._background_wall_max, 3),
+            'backgroundCpuMsTotal': round(self._background_cpu_total, 3),
+            'backgroundCpuMsMax': round(self._background_cpu_max, 3),
+            'memoryHighWaterBytes': self._memory_high_water,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def _result_from_call(self, call: _PrepareCall, waited_ms: float, outcome: str,
+                          active: int, snapshot: dict[str, Any], residual_out: float | None = None) -> MemoryPrepareResult:
+        return MemoryPrepareResult(
+            context=call.context if outcome == 'completed' else None,
+            outcome=outcome,
+            waited_ms=round(waited_ms, 3),
+            wall_ms=round(call.wall_ms, 3) if call.wall_ms is not None else None,
+            cpu_ms=round(call.cpu_ms, 3) if call.cpu_ms is not None else None,
+            residual_wall_ms=round(residual_out, 3) if residual_out is not None else None,
+            active_workers=active,
+            metrics=snapshot,
+            error=call.error,
+        )
+
+    def _run(self, call: _PrepareCall, target, args, kwargs, fields) -> None:
+        started = time.perf_counter()
+        cpu_started = time.thread_time()
+        context = None
+        error = None
+        outcome = 'completed'
+        try:
+            context = target(*args, **kwargs)
+        except BaseException as exc:
+            error = exc
+            outcome = 'failed'
+        wall_ms = (time.perf_counter() - started) * 1000
+        cpu_ms = (time.thread_time() - cpu_started) * 1000
+        high_water = process_high_water_bytes()
+        residual = None
+        background = False
+        with self._lock:
+            call.done = True
+            call.outcome = outcome
+            call.context = context
+            call.error = error
+            call.wall_ms = wall_ms
+            call.cpu_ms = cpu_ms
+            background = call.timed_out or call.abandoned
+            if background:
+                marker = call.timeout_wall if call.timed_out else call.abandon_wall
+                marker = marker if marker is not None else started
+                residual = max(0.0, (time.perf_counter() - marker) * 1000)
+                self._background_finished += 1
+                self._background_wall_total += residual
+                self._background_wall_max = max(self._background_wall_max, residual)
+                self._background_cpu_total += cpu_ms
+                self._background_cpu_max = max(self._background_cpu_max, cpu_ms)
+            if outcome == 'completed':
+                self._completed += 1
+            else:
+                self._failed += 1
+            self._active -= 1
+            if high_water is not None and (
+                self._memory_high_water is None or high_water > self._memory_high_water
+            ):
+                self._memory_high_water = high_water
+            active = self._active
+            snapshot = self._snapshot_locked()
+            self._slots.release()
+        if background:
+            field_text = ' '.join(f'{key}={value}' for key, value in (fields or {}).items())
+            logger.warning(
+                'agent.memory.context.background_finished %s wall_ms=%.3f cpu_ms=%.3f '
+                'residual_wall_ms=%.3f active_workers=%d active_workers_peak=%d timeout_count=%d '
+                'rejected_count=%d memory_high_water_bytes=%s',
+                field_text, wall_ms, cpu_ms, residual or 0.0, active,
+                snapshot['activeWorkersPeak'], snapshot['timeoutCount'],
+                snapshot['rejectedCount'], snapshot['memoryHighWaterBytes'],
+            )
+
+    async def prepare(self, target, *args, timeout: float, fields: Mapping[str, Any] | None = None,
+                      **kwargs) -> MemoryPrepareResult:
+        if not self._slots.acquire(blocking=False):
+            with self._lock:
+                self._rejected += 1
+                active = self._active
+                snapshot = self._snapshot_locked()
+            return MemoryPrepareResult(outcome='rejected', active_workers=active, metrics=snapshot)
+        call = _PrepareCall()
+        with self._lock:
+            self._dispatches += 1
+            self._active += 1
+            self._active_peak = max(self._active_peak, self._active)
+            active = self._active
+        started = time.perf_counter()
+        try:
+            future = asyncio.get_running_loop().run_in_executor(
+                None, self._run, call, target, args, kwargs, dict(fields or {}))
+        except BaseException:
+            with self._lock:
+                self._active -= 1
+                self._slots.release()
+            raise
+        try:
+            await asyncio.wait_for(future, timeout)
+        except TimeoutError:
+            waited_ms = (time.perf_counter() - started) * 1000
+            with self._lock:
+                if call.done:
+                    active = self._active
+                    snapshot = self._snapshot_locked()
+                    if call.outcome == 'completed':
+                        return self._result_from_call(call, waited_ms, 'completed', active, snapshot)
+                    return self._result_from_call(call, waited_ms, 'failed', active, snapshot)
+                call.timed_out = True
+                call.timeout_wall = time.perf_counter()
+                self._timeouts += 1
+                active = self._active
+                snapshot = self._snapshot_locked()
+            return MemoryPrepareResult(
+                outcome='timeout', waited_ms=round(waited_ms, 3), active_workers=active, metrics=snapshot,
+            )
+        except asyncio.CancelledError:
+            with self._lock:
+                if not call.done:
+                    call.abandoned = True
+                    call.abandon_wall = time.perf_counter()
+                    self._cancelled += 1
+            raise
+        waited_ms = (time.perf_counter() - started) * 1000
+        with self._lock:
+            active = self._active
+            snapshot = self._snapshot_locked()
+            if call.outcome == 'completed':
+                return self._result_from_call(call, waited_ms, 'completed', active, snapshot)
+            return self._result_from_call(call, waited_ms, 'failed', active, snapshot)
+
+
+DEFAULT_RUNNER = MemoryPrepareRunner(MAX_PREPARE_WORKERS)
+
+
+async def prepare_memory_context_async(target, *args, timeout: float,
+                                       fields: Mapping[str, Any] | None = None,
+                                       **kwargs) -> MemoryPrepareResult:
+    return await DEFAULT_RUNNER.prepare(target, *args, timeout=timeout, fields=fields, **kwargs)
+
+
+def memory_prepare_metrics() -> dict[str, Any]:
+    return DEFAULT_RUNNER.snapshot()

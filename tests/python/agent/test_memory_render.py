@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import threading
@@ -724,6 +725,159 @@ def test_prepare_memory_context_shadow_records_metrics_without_prefix(tmp_path_f
     with pytest.MonkeyPatch.context() as monkeypatch:
         tmp_path = tmp_path_factory.mktemp('case')
         check_prepare_memory_context_uses_snapshot_and_falls_back_safely(tmp_path, monkeypatch)
+
+
+def test_memory_prepare_runner_completes_and_records_metrics():
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=2)
+    result = asyncio.run(runner.prepare(lambda value: value, 'context', timeout=1))
+    assert result.outcome == 'completed'
+    assert result.context == 'context'
+    assert result.error is None
+    assert result.active_workers == 0
+    snapshot = runner.snapshot()
+    assert snapshot['maxWorkers'] == 2
+    assert snapshot['activeWorkers'] == 0
+    assert snapshot['activeWorkersPeak'] == 1
+    assert snapshot['dispatches'] == 1
+    assert snapshot['completed'] == 1
+    assert snapshot['timeoutCount'] == 0
+    assert snapshot['rejectedCount'] == 0
+    assert snapshot['backgroundFinished'] == 0
+    assert 'memoryHighWaterBytes' in snapshot
+
+
+def test_memory_prepare_runner_caps_workers_and_accounts_background_finish(caplog):
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_prepare():
+        entered.set()
+        release.wait(3)
+        return agent_memory.MemoryContext('<memory>slow</memory>', 30, 'slow', {})
+
+    async def scenario():
+        first_task = asyncio.create_task(
+            runner.prepare(slow_prepare, timeout=0.02, fields={'turn_id': 't1'}))
+        await asyncio.sleep(0.05)
+        assert entered.is_set()
+        rejected = await runner.prepare(slow_prepare, timeout=0.02)
+        assert rejected.outcome == 'rejected'
+        assert rejected.context is None
+        assert rejected.metrics['activeWorkers'] == 1
+        first = await first_task
+        assert first.outcome == 'timeout'
+        assert first.context is None
+        assert runner.snapshot()['activeWorkers'] == 1
+        release.set()
+        for _ in range(300):
+            if runner.snapshot()['activeWorkers'] == 0:
+                break
+            await asyncio.sleep(0.01)
+        return first
+
+    first = asyncio.run(scenario())
+    snapshot = runner.snapshot()
+    assert first.active_workers == 1
+    assert snapshot['maxWorkers'] == 1
+    assert snapshot['activeWorkers'] == 0
+    assert snapshot['activeWorkersPeak'] == 1
+    assert snapshot['dispatches'] == 1
+    assert snapshot['completed'] == 1
+    assert snapshot['timeoutCount'] == 1
+    assert snapshot['rejectedCount'] == 1
+    assert snapshot['backgroundFinished'] == 1
+    assert snapshot['backgroundWallMsTotal'] > 0
+    assert snapshot['backgroundWallMsMax'] > 0
+    assert snapshot['backgroundCpuMsTotal'] >= 0
+    assert snapshot['backgroundCpuMsMax'] >= 0
+    assert 'agent.memory.context.background_finished' in caplog.text
+    assert 'turn_id=t1' in caplog.text
+    assert 'wall_ms=' in caplog.text
+    assert 'cpu_ms=' in caplog.text
+    assert 'residual_wall_ms=' in caplog.text
+    assert 'active_workers=0' in caplog.text
+    assert 'active_workers_peak=1' in caplog.text
+
+
+def test_memory_prepare_runner_records_failed_target():
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+
+    def failing():
+        raise RuntimeError('prepare failed')
+
+    result = asyncio.run(runner.prepare(failing, timeout=1))
+    assert result.outcome == 'failed'
+    assert result.context is None
+    assert isinstance(result.error, RuntimeError)
+    snapshot = runner.snapshot()
+    assert snapshot['failed'] == 1
+    assert snapshot['completed'] == 0
+    assert snapshot['activeWorkers'] == 0
+
+
+def test_memory_prepare_runner_zero_timeout_releases_slot_after_worker_finishes():
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+
+    def slow_prepare():
+        time.sleep(0.05)
+        return 'late'
+
+    async def scenario():
+        timed_out = await runner.prepare(slow_prepare, timeout=0)
+        assert timed_out.outcome == 'timeout'
+        for _ in range(300):
+            if runner.snapshot()['activeWorkers'] == 0:
+                break
+            await asyncio.sleep(0.01)
+        follow_up = await runner.prepare(lambda: 'ok', timeout=1)
+        return follow_up
+
+    follow_up = asyncio.run(scenario())
+    snapshot = runner.snapshot()
+    assert follow_up.outcome == 'completed'
+    assert follow_up.context == 'ok'
+    assert snapshot['activeWorkers'] == 0
+    assert snapshot['backgroundFinished'] == 1
+    assert snapshot['rejectedCount'] == 0
+
+
+def test_memory_prepare_runner_accounts_cancelled_worker_until_finished():
+    from opendirector.agent.memory_prepare import MemoryPrepareRunner
+    runner = MemoryPrepareRunner(max_workers=1)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_prepare():
+        entered.set()
+        release.wait(3)
+        return 'done'
+
+    async def scenario():
+        task = asyncio.create_task(runner.prepare(slow_prepare, timeout=5))
+        await asyncio.sleep(0.05)
+        assert entered.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        snapshot = runner.snapshot()
+        assert snapshot['activeWorkers'] == 1
+        assert snapshot['cancelledCount'] == 1
+        release.set()
+        for _ in range(300):
+            if runner.snapshot()['activeWorkers'] == 0:
+                break
+            await asyncio.sleep(0.01)
+
+    asyncio.run(scenario())
+    snapshot = runner.snapshot()
+    assert snapshot['activeWorkers'] == 0
+    assert snapshot['backgroundFinished'] == 1
+    assert snapshot['completed'] == 1
 
 
 def test_prepare_memory_context_reports_activation_counts_from_snapshot(tmp_path, monkeypatch):

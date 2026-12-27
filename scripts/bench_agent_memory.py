@@ -19,6 +19,7 @@ sample. No model or provider is called.
 """
 
 import argparse
+import asyncio
 import gc
 from hashlib import sha256
 from inspect import signature
@@ -187,6 +188,92 @@ def code_sha(source):
         return None
     value = completed.stdout.strip()
     return value if completed.returncode == 0 and value else None
+
+
+def prepare_bounds_probe(root):
+    try:
+        from opendirector.agent.memory_prepare import MemoryPrepareRunner, process_high_water_bytes
+    except ImportError:
+        return None
+    assets = make_assets()
+    churn_id = UUID(int=999002)
+    churn_assets = {
+        **{key: dict(value) for key, value in assets.items()},
+        str(churn_id): {
+            'id': churn_id,
+            'revision': 1,
+            'fingerprint': 'sha256:' + 'e' * 64,
+            'kind': 'image',
+            'name': 'bounds-churn.png',
+            'metadata': {'mimeType': 'image/png'},
+        },
+    }
+    fixture_root = root / f'project-10k-bounds-{os.getpid()}'
+    shutil.copytree(root / 'project-10k-assets', fixture_root)
+    store = MemoryStore(fixture_root)
+
+    def target():
+        return prepare_context(store, 'auto', churn_assets)
+
+    async def wait_idle(runner):
+        for _ in range(1000):
+            if runner.snapshot()['activeWorkers'] == 0:
+                return
+            await asyncio.sleep(0.01)
+
+    async def single():
+        runner = MemoryPrepareRunner(max_workers=1)
+        before = process_high_water_bytes()
+        result = await runner.prepare(target, timeout=agent_memory.PREPARE_TIMEOUT_SECONDS)
+        await wait_idle(runner)
+        snapshot = runner.snapshot()
+        snapshot['memoryHighWaterGrowthBytes'] = (
+            max(0, snapshot['memoryHighWaterBytes'] - before)
+            if snapshot['memoryHighWaterBytes'] is not None and before is not None else None
+        )
+        return result, snapshot
+
+    async def concurrent():
+        runner = MemoryPrepareRunner(max_workers=2)
+        before = process_high_water_bytes()
+        results = await asyncio.gather(*[
+            runner.prepare(target, timeout=agent_memory.PREPARE_TIMEOUT_SECONDS)
+            for _ in range(5)
+        ])
+        await wait_idle(runner)
+        snapshot = runner.snapshot()
+        snapshot['memoryHighWaterGrowthBytes'] = (
+            max(0, snapshot['memoryHighWaterBytes'] - before)
+            if snapshot['memoryHighWaterBytes'] is not None and before is not None else None
+        )
+        snapshot['outcomes'] = [result.outcome for result in results]
+        snapshot['rejectedImmediately'] = sum(1 for result in results if result.outcome == 'rejected')
+        return results, snapshot
+
+    baseline_high_water = process_high_water_bytes()
+    single_result, single_snapshot = asyncio.run(single())
+    concurrent_results, concurrent_snapshot = asyncio.run(concurrent())
+    combined_growth = (
+        max(0, concurrent_snapshot['memoryHighWaterBytes'] - baseline_high_water)
+        if concurrent_snapshot['memoryHighWaterBytes'] is not None and baseline_high_water is not None
+        else None
+    )
+    return {
+        'timeoutSeconds': agent_memory.PREPARE_TIMEOUT_SECONDS,
+        'memoryHighWaterGrowthBytes': combined_growth,
+        'single': {
+            **single_snapshot,
+            'outcome': single_result.outcome,
+            'waitedMs': single_result.waited_ms,
+            'workerWallMs': single_result.wall_ms,
+            'workerCpuMs': single_result.cpu_ms,
+            'residualWallMs': single_result.residual_wall_ms,
+        },
+        'concurrent': {
+            **concurrent_snapshot,
+            'maxWaitMs': round(max(result.waited_ms for result in concurrent_results), 3),
+        },
+    }
 
 
 def timed_call(operation):
@@ -558,6 +645,39 @@ def worker_main(root):
     except Exception as error:
         fail('100_validation', repr(error))
 
+    prepare_metrics = None
+    try:
+        prepare_metrics = prepare_bounds_probe(root)
+    except Exception as error:
+        fail('prepare_bounds', repr(error))
+    if prepare_metrics is not None:
+        single = prepare_metrics['single']
+        concurrent = prepare_metrics['concurrent']
+        for name, value in (
+            ('prepare_single_timeout_waited', single['waitedMs']),
+            ('prepare_single_timeout_background_wall', single.get('backgroundWallMsMax')),
+            ('prepare_single_timeout_background_cpu', single.get('backgroundCpuMsMax')),
+            ('prepare_concurrent_max_waited', concurrent['maxWaitMs']),
+            ('prepare_concurrent_background_wall_total', concurrent['backgroundWallMsTotal']),
+            ('prepare_concurrent_background_cpu_total', concurrent['backgroundCpuMsTotal']),
+        ):
+            if value is not None:
+                record(name, [value])
+        if single['activeWorkersPeak'] > 1:
+            fail('prepare_bounds_single', 'single worker peak exceeded one')
+        elif concurrent['activeWorkersPeak'] > 2:
+            fail('prepare_bounds_concurrent', 'concurrent worker peak exceeded two')
+        elif concurrent['rejectedImmediately'] != 3:
+            fail('prepare_bounds_concurrent', 'expected three immediately rejected calls')
+        elif concurrent['activeWorkers'] != 0 or single['activeWorkers'] != 0:
+            fail('prepare_bounds', 'workers still active after wait')
+        elif (
+            prepare_metrics['memoryHighWaterGrowthBytes'] is not None
+            and prepare_metrics['memoryHighWaterGrowthBytes'] > 128 * 1024 * 1024
+        ):
+            fail('prepare_bounds', 'memory high-water growth exceeded 128 MiB')
+        else:
+            checks['verified'] += 1
     return {
         'codeSha': code_sha(SOURCE),
         'rendererVersion': getattr(agent_memory, 'RENDERER_VERSION', None),
@@ -566,6 +686,7 @@ def worker_main(root):
         'nproc': os.cpu_count(),
         'operations': {name: summarize(values) for name, values in samples.items()},
         'digests': digests,
+        'prepareBounds': prepare_metrics,
         'checks': checks,
         'errors': errors,
     }
@@ -627,6 +748,11 @@ def merge_results(results):
         'operations': operations,
         'digests': digests,
         'checks': {'errors': errors, 'verified': verified, 'digestErrors': digest_errors},
+        'prepareBounds': [
+            {'worker': index, **result['prepareBounds']}
+            for index, result in enumerate(results)
+            if result.get('prepareBounds') is not None
+        ],
         'workers': len(results),
         'digestErrors': digest_errors,
         'workerErrors': [message for result in results for message in result['errors']],

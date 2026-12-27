@@ -2876,6 +2876,85 @@ def check_memory_prepare_timeout_dispatches_without_memory(assistant, monkeypatc
     assert session['memoryFingerprint'] is None
 
 
+def test_memory_prepare_rejects_when_background_slots_are_exhausted(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp('case')
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        with make_assistant_case(tmp_path, monkeypatch) as assistant:
+            check_memory_prepare_rejects_when_background_slots_are_exhausted(
+                assistant, monkeypatch, tmp_path)
+
+
+def check_memory_prepare_rejects_when_background_slots_are_exhausted(assistant, monkeypatch, tmp_path):
+    client, _, _ = assistant
+    monkeypatch.setenv('OPENDIRECTOR_MEMORY', 'auto')
+    root = _memory_project(client, f'Memory Prepare Bounds {uuid4().hex[:8]}')
+    path = root + '/assistant'
+    directory, pid = _memory_directory(tmp_path, root)
+    _seed_preference(directory, pid)
+    calls = []
+
+    async def stream(self, run):
+        calls.append([dict(item) for item in run.messages])
+        yield {'type': 'delta', 'text': 'ok'}
+
+    monkeypatch.setattr(agent.AgentRuntimes, 'stream', stream)
+    from opendirector.agent import memory as agent_memory
+    from opendirector.agent import memory_prepare as agent_memory_prepare
+    runner = agent_memory_prepare.MemoryPrepareRunner(max_workers=1)
+    monkeypatch.setattr(agent_memory_prepare, 'DEFAULT_RUNNER', runner)
+    monkeypatch.setattr(agent_memory, 'PREPARE_TIMEOUT_SECONDS', 0.02, raising=False)
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_prepare(*args, **kwargs):
+        entered.set()
+        release.wait(3)
+        finished.set()
+        return agent_memory.MemoryContext(
+            '<memory>slow fallback</memory>', 30, 'slow', {'version': 'slow'},
+            event={'type': 'auto_envelope'},
+        )
+
+    monkeypatch.setattr(agent_memory, 'prepare_memory_context', slow_prepare)
+    cid = client.get(path).json()['conversationId']
+    first_turn_id = str(uuid4())
+    first_response = frames(_memory_turn(client, path, cid, 'first bounded turn', turn_id=first_turn_id))
+    assert entered.wait(1)
+    assert first_response[-1]['conversation']['messages'][-1]['status'] == 'complete'
+    assert all('<memory' not in str(item.get('content', '')) for item in calls[-1])
+    first_timing = json.loads(
+        (directory / 'agent-runs' / 'timing' / f'{first_turn_id}.json').read_text(encoding='utf-8'))
+    assert first_timing['summary']['memoryPrepare']['outcome'] == 'timeout'
+    assert first_timing['summary']['memoryPrepare']['maxWorkers'] == 1
+
+    second_turn_id = str(uuid4())
+    try:
+        second_response = frames(_memory_turn(client, path, cid, 'second rejected turn', turn_id=second_turn_id))
+        assert second_response[-1]['conversation']['messages'][-1]['status'] == 'complete'
+        assert all('<memory' not in str(item.get('content', '')) for item in calls[-1])
+        second_timing = json.loads(
+            (directory / 'agent-runs' / 'timing' / f'{second_turn_id}.json').read_text(encoding='utf-8'))
+        prepare = second_timing['summary']['memoryPrepare']
+        assert prepare['outcome'] == 'rejected'
+        assert prepare['activeWorkers'] == 1
+        assert prepare['maxWorkers'] == 1
+        assert prepare['rejectedCount'] >= 1
+        assert prepare['timeoutCount'] >= 1
+    finally:
+        release.set()
+        assert finished.wait(1)
+    deadline = time.time() + 3
+    while runner.snapshot()['activeWorkers'] and time.time() < deadline:
+        time.sleep(0.01)
+    snapshot = runner.snapshot()
+    assert snapshot['activeWorkers'] == 0
+    assert snapshot['backgroundFinished'] == 1
+    assert snapshot['activeWorkersPeak'] == 1
+    assert snapshot['timeoutCount'] == 1
+    assert snapshot['rejectedCount'] == 1
+
+
 def test_memory_media_cards_render_from_live_references_with_snapshot_parity(tmp_path_factory):
     tmp_path = tmp_path_factory.mktemp('case')
     with pytest.MonkeyPatch.context() as monkeypatch:
